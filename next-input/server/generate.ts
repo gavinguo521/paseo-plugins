@@ -2,10 +2,13 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { cliCommand } from "./claude.ts";
 import { validModelId } from "../shared/model.ts";
 import type { Message } from "./context.ts";
 import { parseSuggestion } from "./context.ts";
 import { isolatedCodexHome, sourceCodexHome } from "./codex-home.ts";
+
+export { cliCommand };
 
 const instruction = `You predict the user's next message from a conversation.
 Write one short, specific sentence in the user's language and voice. Do not answer questions, perform tasks, or invent facts. Continue the user's current intent when appropriate.
@@ -23,13 +26,15 @@ export function claudeArgs(model = "haiku"): string[] {
     "--no-session-persistence", "--prompt-suggestions", "false", "--system-prompt", instruction];
 }
 
-export function generate(messages: Message[], signal: AbortSignal, cli: string, model = "haiku"): Promise<string> {
-  return new Promise((resolve, reject) => {
+export async function generate(messages: Message[], signal: AbortSignal, cli: string, model = "haiku"): Promise<string> {
+  if (signal.aborted) throw new Error("预测已取消");
+  const { file, args } = await cliCommand(cli, claudeArgs(model));
+  return new Promise<string>((resolve, reject) => {
     if (signal.aborted) return reject(new Error("预测已取消"));
     // 沿用本机 Claude 的认证、服务地址和代理；上下文经 stdin 传入，不放进进程参数。
-    const child = execFile(cli, claudeArgs(model), {
+    const child = execFile(file, args, {
       cwd: homedir(), env: { ...process.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
-      signal, timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+      windowsHide: true, signal, timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
     }, (error, stdout) => {
       if (error) return reject(new Error("预测失败或超时，请检查本机 Claude 登录和连接"));
       try {
@@ -73,11 +78,12 @@ async function runCodex(messages: Message[], signal: AbortSignal, cli: string, m
   const isolated = await isolatedCodexHome(source);
   const outputFile = join(isolated.root, "last-message.txt");
   try {
+    const { file, args } = await cliCommand(cli, codexArgs(outputFile, model, fast));
     await new Promise<void>((resolve, reject) => {
       // 上下文经 stdin 传入，不放进进程参数。
-      const child = execFile(cli, codexArgs(outputFile, model, fast), {
+      const child = execFile(file, args, {
         cwd: isolated.work, env: { ...process.env, CODEX_HOME: isolated.home },
-        signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+        windowsHide: true, signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
       }, error => error ? reject(new Error("预测失败或超时，请检查本机 Codex 登录和连接")) : resolve());
       child.stdin?.on("error", () => {});
       child.stdin?.end(`${instruction}\n\nConversation (JSON):\n${JSON.stringify({ conversation: messages })}`);
